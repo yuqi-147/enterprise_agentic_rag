@@ -1,0 +1,109 @@
+name: enterprise-rag
+
+x-backend-environment: &backend-environment
+  ENVIRONMENT: production
+  UPLOAD_DIR: /app/data/uploads
+  REDIS_URL: redis://redis:6379/0
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - application
+
+  api:
+    image: enterprise-rag-backend:local
+    build:
+      context: ../backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment: *backend-environment
+    volumes:
+      - uploads:/app/data/uploads
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    networks:
+      - application
+      - infrastructure
+
+  worker:
+    image: enterprise-rag-backend:local
+    restart: unless-stopped
+    command:
+      - celery
+      - -A
+      - app.workers.celery_app
+      - worker
+      - --loglevel=INFO
+      - --queues=document_index
+    env_file:
+      - .env
+    environment: *backend-environment
+    volumes:
+      - uploads:/app/data/uploads
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    # 后端镜像默认检查 HTTP /health；Worker 不提供 HTTP 服务，必须覆盖为 Celery ping。
+    healthcheck:
+      test: ["CMD", "celery", "-A", "app.workers.celery_app", "inspect", "ping", "--timeout=5"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    networks:
+      - application
+      - infrastructure
+
+  frontend:
+    image: enterprise-rag-frontend:local
+    build:
+      context: ../frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - application
+
+volumes:
+  uploads:
+  redis_data:
+
+networks:
+  application:
+    driver: bridge
+  # PostgreSQL 与 Milvus 已在服务器上运行时，API/Worker 通过此网络访问它们。
+  infrastructure:
+    external: true
+    name: ${INFRA_NETWORK}

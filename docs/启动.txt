@@ -1,0 +1,41 @@
+1. 打开 SSH 隧道
+新开一个 PowerShell，保持不要关闭：
+ssh -N `
+  -o ExitOnForwardFailure=yes `
+  -o ServerAliveInterval=30 `
+  -o ServerAliveCountMax=3 `
+  -L 5433:127.0.0.1:5432 `
+  root@你的云服务器公网IP
+确认本机能连到 PostgreSQL：
+Test-NetConnection 127.0.0.1 -Port 5433
+看到 TcpTestSucceeded : True 才继续。
+2. 启动后端
+新开第二个 PowerShell：
+cd E:\workspace\enterprise_agentic_rag\backend
+..\ .venv\Scripts\Activate.ps1
+注意上面路径中 ..\ .venv 不应有空格，正确写法是：
+..\ .venv\Scripts\Activate.ps1
+PowerShell 实际应输入这一行：
+..\ .venv\Scripts\Activate.ps1
+如果复制时不方便，直接使用绝对路径最稳：
+E:\workspace\enterprise_agentic_rag\.venv\Scripts\Activate.ps1
+然后启动：
+python -m scripts.run_dev
+验证：
+curl.exe http://127.0.0.1:8000/health
+3. 启动前端
+新开第三个 PowerShell：
+cd E:\workspace\enterprise_agentic_rag\frontend
+npm run dev
+浏览器打开：
+http://localhost:5173/
+正常开发时启动顺序就是：
+SSH 隧道 → 后端 FastAPI → 前端 Vite
+如果云服务器重启过，再登录服务器确认 PostgreSQL：
+cd /opt/enterprise-agentic-rag/postgres
+docker compose ps
+docker compose up -d
+补充：激活虚拟环境的相对路径正确写法应是：
+..\ .venv\Scripts\Activate.ps1
+其中不应有空格；你直接用下面这个绝对路径即可避免问题：
+E:\workspace\enterprise_agentic_rag\.venv\Scripts\Activate.ps1
