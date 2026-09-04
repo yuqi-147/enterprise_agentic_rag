@@ -136,7 +136,7 @@ class ExplicitAgentGraphTests(unittest.TestCase):
         )
         self.assertEqual(
             _after_retrieval({"retrieval_reliable": True, "retry_count": 0}),
-            "generate_answer",
+            "analyze_table_computation",
         )
 
     def test_evaluate_retrieval_marks_low_score_unreliable(self) -> None:

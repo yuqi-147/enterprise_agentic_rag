@@ -19,6 +19,8 @@ class KnowledgeSearchResult(BaseModel):
     page_number: int | None = None
     department_id: str | None = None
     visibility: str | None = None
+    element_id: str | None = None
+    chunk_type: str | None = None
 
 
 class KnowledgeSearchResponse(BaseModel):

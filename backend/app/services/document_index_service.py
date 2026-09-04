@@ -6,10 +6,14 @@ from uuid import uuid4
 from sqlalchemy.orm import Session
 
 from app.models.document_index_job import DocumentIndexJobRecord
-from app.repositories.document_repository import get_document
+from app.repositories.document_repository import get_document, get_document_version
 from app.repositories.document_index_job_repository import (
     add_document_index_job,
     get_latest_document_index_job,
+)
+from app.services.outbox_service import (
+    cancel_document_index_outbox_event,
+    create_document_index_outbox_event,
 )
 from app.schemas.index_job import IndexJobStage
 
@@ -66,18 +70,30 @@ def create_document_index_job(
     session: Session,
     *,
     document_id: str,
+    version_id: str | None = None,
+    dispatch_ready: bool = True,
 ) -> DocumentIndexJobRecord:
     """创建待投递的任务，但不提交，以便与文档创建同事务完成。"""
 
     job = DocumentIndexJobRecord(
         job_id=str(uuid4()),
         document_id=document_id,
+        version_id=version_id,
         status="queued",
         stage="saving",
         progress=0,
         retry_count=0,
     )
-    return add_document_index_job(session, job)
+    job = add_document_index_job(session, job)
+    # 与 job 同一数据库事务提交：无论 API 在提交后何时崩溃，事件都可由
+    # Dispatcher 扫描到。首传文件在对象存储完成前保持 awaiting_storage。
+    create_document_index_outbox_event(
+        session,
+        document_id=document_id,
+        job_id=job.job_id,
+        ready_for_dispatch=dispatch_ready,
+    )
+    return job
 
 
 def create_document_index_retry(
@@ -110,6 +126,49 @@ def create_document_index_retry(
     return create_document_index_job(
         session,
         document_id=document.document_id,
+        dispatch_ready=True,
+    )
+
+
+def create_document_version_index_retry(
+    session: Session,
+    *,
+    document_id: str,
+    version_id: str,
+    tenant_id: str,
+    department_id: str | None,
+) -> DocumentIndexJobRecord:
+    """为失败的新版本原地创建索引任务，不影响仍在线的 current version。"""
+
+    document = get_document(
+        session,
+        document_id=document_id,
+        tenant_id=tenant_id,
+    )
+    if document is None or (
+        department_id is not None
+        and document.department_id != department_id
+    ):
+        raise DocumentIndexJobNotFoundError("文档不存在或无权重新索引")
+
+    version = get_document_version(
+        session,
+        document_id=document_id,
+        version_id=version_id,
+    )
+    if version is None:
+        raise DocumentIndexJobNotFoundError("文档版本不存在或无权重新索引")
+    if version.status != "failed":
+        raise DocumentIndexRetryNotAllowedError("只有索引失败的版本可以重新索引")
+
+    version.status = "processing"
+    version.chunk_count = 0
+    version.error_message = None
+    return create_document_index_job(
+        session,
+        document_id=document.document_id,
+        version_id=version.version_id,
+        dispatch_ready=True,
     )
 
 
@@ -140,8 +199,25 @@ def cancel_document_index_job(
         raise InvalidIndexJobStateError("只有排队或运行中的任务可以取消")
 
     mark_document_index_job_cancelled(job)
-    document.status = "failed"
-    document.error_message = "索引任务已被用户取消"
+    cancel_document_index_outbox_event(session, job_id=job.job_id)
+    cancelled_version = (
+        get_document_version(
+            session,
+            document_id=document.document_id,
+            version_id=job.version_id,
+        )
+        if job.version_id is not None
+        else None
+    )
+    if cancelled_version is not None:
+        cancelled_version.status = "failed"
+        cancelled_version.error_message = "索引任务已被用户取消"
+    # 只取消新版本时，当前 active 文档必须保持 indexed 状态。
+    if cancelled_version is None or (
+        cancelled_version.version_id == document.current_version_id
+    ):
+        document.status = "failed"
+        document.error_message = "索引任务已被用户取消"
     return job
 
 

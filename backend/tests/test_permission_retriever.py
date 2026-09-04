@@ -151,3 +151,116 @@ class SearchKnowledgeTests(TestCase):
 
         self.assertIn('company\\"a', expression)
         self.assertIn("AI\\\\Research", expression)
+
+    def test_hierarchical_mode_routes_document_then_section_then_child(self) -> None:
+        class FakeVectorStore:
+            def __init__(self) -> None:
+                self.arguments: list[dict] = []
+
+            def similarity_search_with_score(self, **kwargs):
+                self.arguments.append(kwargs)
+                expr = kwargs["expr"]
+                if 'chunk_type == "document_summary"' in expr:
+                    return [(
+                        _document("文档概览", chunk_id="l1", document_id="d1"),
+                        0.9,
+                    )]
+                if 'chunk_type == "section_summary"' in expr:
+                    document = _document("章节概览", chunk_id="l2", document_id="d1")
+                    document.metadata.update({"version_id": "v1", "section_key": "s1"})
+                    return [(document, 0.85)]
+                document = _document("精确证据", chunk_id="c1", document_id="d1")
+                document.metadata.update({"version_id": "v1", "section_key": "s1", "chunk_type": "child"})
+                return [(document, 0.8)]
+
+        vector_store = FakeVectorStore()
+        settings = SimpleNamespace(
+            retrieval_mode="dense",
+            retrieval_candidate_multiplier=4,
+            retrieval_candidate_limit=80,
+            retrieval_min_score=0.35,
+            retrieval_max_chunks_per_document=2,
+            retrieval_duplicate_threshold=0.92,
+            retrieval_hierarchical_enabled=True,
+            retrieval_hierarchical_document_candidates=8,
+            retrieval_hierarchical_section_candidates=16,
+        )
+
+        with (
+            patch(
+                "app.rag.retrievers.permission_retriever.get_vector_store",
+                return_value=vector_store,
+            ),
+            patch(
+                "app.rag.retrievers.permission_retriever.get_settings",
+                return_value=settings,
+            ),
+            patch(
+                "app.rag.retrievers.permission_retriever._filter_to_current_versions",
+                side_effect=lambda value: value,
+            ),
+            patch(
+                "app.rag.retrievers.permission_retriever._tenant_has_unmigrated_flat_documents",
+                return_value=False,
+            ),
+        ):
+            results = search_knowledge(
+                query="培训假有几天",
+                tenant_id="company_a",
+                department_id="HR",
+                k=3,
+            )
+
+        self.assertEqual(results[0][0].page_content, "精确证据")
+        self.assertEqual(len(vector_store.arguments), 3)
+        self.assertIn('chunk_type == "document_summary"', vector_store.arguments[0]["expr"])
+        self.assertIn('chunk_type == "section_summary"', vector_store.arguments[1]["expr"])
+        self.assertIn('section_key in ["s1"]', vector_store.arguments[2]["expr"])
+
+    def test_hierarchical_mode_merges_legacy_flat_results_during_migration(self) -> None:
+        class FakeVectorStore:
+            def __init__(self) -> None:
+                self.arguments: list[dict] = []
+
+            def similarity_search_with_score(self, **kwargs):
+                self.arguments.append(kwargs)
+                expr = kwargs["expr"]
+                if 'chunk_type == "document_summary"' in expr:
+                    doc = _document("新文档概览", chunk_id="l1", document_id="new")
+                    doc.metadata["version_id"] = "v2"
+                    return [(doc, 0.9)]
+                if 'chunk_type == "section_summary"' in expr:
+                    doc = _document("新章节概览", chunk_id="l2", document_id="new")
+                    doc.metadata.update({"version_id": "v2", "section_key": "s-new"})
+                    return [(doc, 0.85)]
+                if 'chunk_type in ["child", "table_row_group", "image_ocr"]' in expr:
+                    doc = _document("新文档证据", chunk_id="new-child", document_id="new")
+                    doc.metadata.update({"version_id": "v2", "chunk_type": "child"})
+                    return [(doc, 0.8)]
+                # 历史平铺向量没有 chunk_type 元数据。
+                return [(_document("旧文档证据", chunk_id="legacy", document_id="old"), 0.79)]
+
+        vector_store = FakeVectorStore()
+        settings = SimpleNamespace(
+            retrieval_mode="dense",
+            retrieval_candidate_multiplier=4,
+            retrieval_candidate_limit=80,
+            retrieval_min_score=0.35,
+            retrieval_max_chunks_per_document=2,
+            retrieval_duplicate_threshold=0.92,
+            retrieval_hierarchical_enabled=True,
+            retrieval_hierarchical_document_candidates=8,
+            retrieval_hierarchical_section_candidates=16,
+        )
+        with (
+            patch("app.rag.retrievers.permission_retriever.get_vector_store", return_value=vector_store),
+            patch("app.rag.retrievers.permission_retriever.get_settings", return_value=settings),
+            patch("app.rag.retrievers.permission_retriever._filter_to_current_versions", side_effect=lambda value: value),
+            patch("app.rag.retrievers.permission_retriever._tenant_has_unmigrated_flat_documents", return_value=True),
+        ):
+            results = search_knowledge(
+                query="制度查询", tenant_id="company_a", department_id="AI", k=3
+            )
+
+        self.assertEqual([item[0].metadata["chunk_id"] for item in results], ["new-child", "legacy"])
+        self.assertEqual(len(vector_store.arguments), 4)

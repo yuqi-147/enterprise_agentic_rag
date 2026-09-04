@@ -38,6 +38,10 @@ artifacts/
 docx_render/
 data/eval/runs/
 data/eval/reports/
+backend/.test-temp/
+backend/wheelhouse/
+docs/ocr-test-image-only.pdf
+docs/ocr_image_table.pdf
 
 # Editors and operating systems
 .vscode/

@@ -6,6 +6,8 @@ from app.repositories.document_repository import (
     list_documents,
     delete_document as delete_document_record,
     get_document,
+    list_document_versions_for_deletion,
+    list_document_versions,
 )
 from app.repositories.document_permission_repository import (
     get_document_permission_map,
@@ -13,12 +15,43 @@ from app.repositories.document_permission_repository import (
 from app.schemas.document import (
     DocumentListItem,
     DocumentListResponse,
+    DocumentVersionItem,
+    DocumentVersionListResponse,
 )
 from app.rag.vectorstores.milvus_store import delete_document_vectors
+from app.storage.object_storage import get_object_storage_for_upload_dir
 from app.schemas.document import DocumentDeleteResponse
 
 class DocumentNotFoundError(LookupError):
     """当前租户下不存在指定文档。"""
+
+
+def get_document_version_history(
+    session: Session,
+    *,
+    document_id: str,
+    tenant_id: str,
+    department_id: str | None,
+) -> DocumentVersionListResponse:
+    """返回可管理逻辑文档的不可变版本历史。"""
+
+    record = get_document(session, document_id=document_id, tenant_id=tenant_id)
+    if record is None or (
+        department_id is not None and record.department_id != department_id
+    ):
+        raise DocumentNotFoundError("文档不存在或无权查看版本历史")
+
+    return DocumentVersionListResponse(
+        document_id=record.document_id,
+        current_version_id=record.current_version_id,
+        items=[
+            DocumentVersionItem.model_validate(version)
+            for version in list_document_versions(
+                session,
+                document_id=record.document_id,
+            )
+        ],
+    )
 
 def get_document_list(
     session: Session,
@@ -103,16 +136,23 @@ def remove_document(
     # document_id由服务端生成且路由会校验为UUID，可安全用于Milvus过滤
     delete_document_vectors(document_id=document_id)
 
-    upload_root = upload_dir.resolve()
-    stored_file = (upload_root / record.stored_filename).resolve()
+    versions = list_document_versions_for_deletion(
+        session,
+        document_id=record.document_id,
+    )
+    storage = get_object_storage_for_upload_dir(upload_dir)
+    for version in versions:
+        if version.storage_uri is not None:
+            storage.delete(version.storage_uri)
+            continue
 
-    # 防止异常文件名导致删除上传目录以外的文件
-    if stored_file.parent != upload_root:
-        raise ValueError("文档存储路径不安全")
-
-    # 文件可能已被人工删除；不存在时仍继续清理数据库
-    if stored_file.exists():
-        stored_file.unlink()
+        # 迁移前的文件还没有 URI，继续按旧路径清理。
+        upload_root = upload_dir.resolve()
+        stored_file = (upload_root / version.stored_filename).resolve()
+        if stored_file.parent != upload_root:
+            raise ValueError("历史文档存储路径不安全")
+        if stored_file.exists():
+            stored_file.unlink()
 
     delete_document_record(session, record)
     session.commit()

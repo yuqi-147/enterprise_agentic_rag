@@ -5,6 +5,12 @@ from app.tasks.document_index_tasks import (
     index_document_task,
     is_retryable_index_error,
 )
+from app.tasks.maintenance_tasks import (
+    backfill_current_version_hierarchical_summaries_task,
+)
+from app.tasks.outbox_tasks import (
+    dispatch_pending_document_index_outbox_events_task,
+)
 
 
 class CeleryAppTests(TestCase):
@@ -20,6 +26,26 @@ class CeleryAppTests(TestCase):
         self.assertEqual(
             celery_app.tasks[index_document_task.name].name,
             "app.tasks.document_index",
+        )
+
+    def test_hierarchical_summary_backfill_task_is_registered(self) -> None:
+        self.assertIn(
+            backfill_current_version_hierarchical_summaries_task.name,
+            celery_app.tasks,
+        )
+        self.assertEqual(
+            celery_app.tasks[backfill_current_version_hierarchical_summaries_task.name].name,
+            "app.tasks.backfill_current_version_hierarchical_summaries",
+        )
+
+    def test_outbox_dispatch_task_is_registered_and_scheduled(self) -> None:
+        self.assertIn(
+            dispatch_pending_document_index_outbox_events_task.name,
+            celery_app.tasks,
+        )
+        self.assertIn(
+            "dispatch-pending-document-index-outbox-events",
+            celery_app.conf.beat_schedule,
         )
 
     def test_only_transient_errors_are_retryable(self) -> None:

@@ -23,6 +23,23 @@ class DocumentRecord(Base):
         primary_key=True,
     )
 
+    # 稳定的逻辑文档名称。历史字段 filename 仍保留到版本化上传完成，
+    # 以兼容当前列表、索引和删除流程。
+    title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # 当前可被普通检索的版本。外键在数据库迁移中创建，避免旧数据迁移中断。
+    current_version_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey(
+            "document_versions.version_id",
+            name="fk_documents_current_version_id_document_versions",
+            ondelete="SET NULL",
+            use_alter=True,
+        ),
+        nullable=True,
+        index=True,
+    )
+
     filename: Mapped[str] = mapped_column(
         String(255),
         nullable=False,

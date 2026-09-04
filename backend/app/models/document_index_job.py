@@ -25,6 +25,19 @@ class DocumentIndexJobRecord(Base):
         nullable=False,
     )
 
+    # 新版索引任务必须固定指向一次不可变上传，不能在 Worker 执行期间
+    # 因 current_version_id 切换而误处理另一版本。旧任务迁移后允许为空。
+    version_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey(
+            "document_versions.version_id",
+            name="fk_document_index_jobs_version_id_document_versions",
+            ondelete="CASCADE",
+        ),
+        nullable=True,
+        index=True,
+    )
+
     # queued、running、succeeded、failed、cancelled
     status: Mapped[str] = mapped_column(
         String(30),
@@ -32,7 +45,7 @@ class DocumentIndexJobRecord(Base):
         default="queued",
     )
 
-    # saving、parsing、splitting、embedding、vector_storing
+    # saving、parsing、splitting、embedding、vector_storing、staging、validating、activating
     stage: Mapped[str | None] = mapped_column(String(30), nullable=True)
 
     # 取值范围由服务层保证为 0～100。
@@ -89,6 +102,11 @@ class DocumentIndexJobRecord(Base):
         Index(
             "ix_document_index_jobs_status_created_at",
             "status",
+            "created_at",
+        ),
+        Index(
+            "ix_document_index_jobs_version_created_at",
+            "version_id",
             "created_at",
         ),
     )

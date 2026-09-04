@@ -1,0 +1,5 @@
+# OCR 是独立服务，官方 paddle:3.0.0 基础镜像已经包含 paddlepaddle。
+# 阿里云 PyPI 镜像已在部署服务器验证可完整解析 PaddleOCR 3.0.0 依赖。
+--index-url https://mirrors.aliyun.com/pypi/simple
+paddleocr==3.0.0
+paddleocr==3.0.0

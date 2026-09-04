@@ -18,10 +18,15 @@ import re
 from difflib import SequenceMatcher
 
 from langchain_core.documents import Document
+from sqlalchemy import func, select
 
 from app.core.config import get_settings
+from app.db.session import SessionLocal
+from app.models.document import DocumentRecord
+from app.models.document_chunk import DocumentChunkRecord
 from app.rag.context_compressor import compress_document_context
 from app.rag.reranker import rerank_results
+from app.rag.retrievers.parent_child_retriever import expand_parent_context
 from app.rag.vectorstores.milvus_store import (
     get_hybrid_bm25_search_store,
     get_hybrid_dense_search_store,
@@ -171,6 +176,248 @@ def select_reliable_results(
     return selected
 
 
+def filter_current_version_results(
+    results: list[tuple[Document, float]],
+    *,
+    current_version_ids: dict[str, str | None],
+) -> list[tuple[Document, float]]:
+    """只保留逻辑文档当前版本的向量结果。
+
+    主索引切换中允许短暂保留归档版本向量，以便删除失败后可重试；此处
+    以 PostgreSQL 的 ``current_version_id`` 为准，防止历史内容重新被召回。
+    没有 version_id 的旧向量维持兼容回退，待其所在文档重新索引后自然消失。
+    """
+
+    filtered: list[tuple[Document, float]] = []
+    for document, score in results:
+        metadata = document.metadata
+        document_id = metadata.get("document_id")
+        version_id = metadata.get("version_id")
+        if not document_id or not version_id:
+            filtered.append((document, score))
+            continue
+        if current_version_ids.get(str(document_id)) == str(version_id):
+            filtered.append((document, score))
+    return filtered
+
+
+def _filter_to_current_versions(
+    results: list[tuple[Document, float]],
+) -> list[tuple[Document, float]]:
+    document_ids = {
+        str(document.metadata.get("document_id"))
+        for document, _score in results
+        if document.metadata.get("document_id")
+        and document.metadata.get("version_id")
+    }
+    if not document_ids:
+        return results
+
+    session = SessionLocal()
+    try:
+        current_version_ids = dict(
+            session.execute(
+                select(
+                    DocumentRecord.document_id,
+                    DocumentRecord.current_version_id,
+                ).where(DocumentRecord.document_id.in_(document_ids))
+            ).all()
+        )
+    finally:
+        session.close()
+    return filter_current_version_results(
+        results,
+        current_version_ids=current_version_ids,
+    )
+
+
+def _exclude_summary_results(
+    results: list[tuple[Document, float]],
+) -> list[tuple[Document, float]]:
+    """L1/L2 仅负责路由，不能被当作给模型回答的最终证据。"""
+
+    return [
+        item
+        for item in results
+        if item[0].metadata.get("chunk_type")
+        not in {"document_summary", "section_summary"}
+    ]
+
+
+def _in_expr(field: str, values: list[str]) -> str:
+    """构造 Milvus `in` 过滤条件，字段和值均由服务端内部生成。"""
+
+    escaped = ", ".join(
+        f'"{_escape_expr_value(value)}"' for value in dict.fromkeys(values)
+    )
+    return f"{field} in [{escaped}]"
+
+
+def _search_index(
+    *,
+    query: str,
+    expr: str,
+    k: int,
+    settings,
+) -> tuple[list[tuple[Document, float]], float]:
+    """在权限表达式之上执行现有 Dense/Hybrid 检索。"""
+
+    if settings.retrieval_mode == "hybrid":
+        dense_results = get_hybrid_dense_search_store().similarity_search_with_score(
+            query=query,
+            k=k,
+            expr=expr,
+        )
+        bm25_results = get_hybrid_bm25_search_store().similarity_search_with_score(
+            query=query,
+            k=k,
+            expr=expr,
+        )
+        return (
+            reciprocal_rank_fusion(
+                dense_results,
+                bm25_results,
+                rrf_k=settings.retrieval_rrf_k,
+                dense_min_score=settings.retrieval_min_score,
+                hybrid_dense_floor=settings.retrieval_hybrid_dense_floor,
+                bm25_relative_threshold=settings.retrieval_bm25_relative_threshold,
+            ),
+            settings.retrieval_hybrid_min_score,
+        )
+
+    return (
+        get_vector_store().similarity_search_with_score(
+            query=query,
+            k=k,
+            expr=expr,
+        ),
+        settings.retrieval_min_score,
+    )
+
+
+def _tenant_has_unmigrated_flat_documents(*, tenant_id: str) -> bool:
+    """检测当前租户是否仍有不能进入 L1/L2 的历史平铺文档。"""
+
+    summary_exists = select(DocumentChunkRecord.chunk_id).where(
+        DocumentChunkRecord.version_id == DocumentRecord.current_version_id,
+        DocumentChunkRecord.chunk_type == "document_summary",
+        DocumentChunkRecord.vector_status == "indexed",
+    ).exists()
+    session = SessionLocal()
+    try:
+        count = session.scalar(
+            select(func.count())
+            .select_from(DocumentRecord)
+            .where(
+                DocumentRecord.tenant_id == tenant_id,
+                DocumentRecord.status == "indexed",
+                ~summary_exists,
+            )
+        ) or 0
+    finally:
+        session.close()
+    return count > 0
+
+
+def _merge_search_results(
+    primary: list[tuple[Document, float]],
+    fallback: list[tuple[Document, float]],
+) -> list[tuple[Document, float]]:
+    """合并层级结果与兼容回退结果，保留同一 Chunk 的最高分。"""
+
+    merged: dict[str, tuple[Document, float]] = {}
+    for document, score in [*primary, *fallback]:
+        key = _result_key(document)
+        previous = merged.get(key)
+        if previous is None or score > previous[1]:
+            merged[key] = (document, float(score))
+    return sorted(merged.values(), key=lambda item: item[1], reverse=True)
+
+
+def _hierarchical_search(
+    *,
+    query: str,
+    permission_expr: str,
+    candidate_k: int,
+    tenant_id: str,
+    settings,
+) -> tuple[list[tuple[Document, float]], float]:
+    """L1 文档 -> L2 章节 -> L3 Child 的权限感知候选收窄。
+
+    任一层没有可用摘要时安全回退到当前平铺 Child 检索，确保旧文档在灰度期
+    不会因尚未重建摘要而不可检索。
+    """
+
+    l1_expr = permission_expr + ' and chunk_type == "document_summary"'
+    l1_results, _ = _search_index(
+        query=query,
+        expr=l1_expr,
+        k=min(settings.retrieval_hierarchical_document_candidates, candidate_k),
+        settings=settings,
+    )
+    l1_results = _filter_to_current_versions(l1_results)
+    document_ids = [
+        str(document.metadata["document_id"])
+        for document, _score in l1_results
+        if document.metadata.get("document_id")
+    ]
+    if not document_ids:
+        return _search_index(
+            query=query,
+            expr=permission_expr,
+            k=candidate_k,
+            settings=settings,
+        )
+
+    l2_expr = (
+        permission_expr
+        + " and "
+        + _in_expr("document_id", document_ids)
+        + ' and chunk_type == "section_summary"'
+    )
+    l2_results, _ = _search_index(
+        query=query,
+        expr=l2_expr,
+        k=min(settings.retrieval_hierarchical_section_candidates, candidate_k),
+        settings=settings,
+    )
+    l2_results = _filter_to_current_versions(l2_results)
+    section_keys = [
+        str(document.metadata["section_key"])
+        for document, _score in l2_results
+        if document.metadata.get("section_key")
+    ]
+
+    l3_filters = [permission_expr, _in_expr("document_id", document_ids)]
+    if section_keys:
+        l3_filters.append(_in_expr("section_key", section_keys))
+    l3_filters.append('chunk_type in ["child", "table_row_group", "image_ocr"]')
+    hierarchical_results, min_score = _search_index(
+        query=query,
+        expr=" and ".join(l3_filters),
+        k=candidate_k,
+        settings=settings,
+    )
+    if not _tenant_has_unmigrated_flat_documents(tenant_id=tenant_id):
+        return hierarchical_results, min_score
+
+    # 存量文件可能已丢失，不能从向量逆推出 Parent/Child。此时把旧平铺结果
+    # 合并回来，直到用户重新上传原件完成升级为止；不因启用新能力漏知识。
+    fallback_results, _ = _search_index(
+        query=query,
+        expr=permission_expr,
+        k=min(candidate_k * 2, settings.retrieval_candidate_limit),
+        settings=settings,
+    )
+    return (
+        _merge_search_results(
+            hierarchical_results,
+            _exclude_summary_results(fallback_results),
+        ),
+        min_score,
+    )
+
+
 def reciprocal_rank_fusion(
     dense_results: list[tuple[Document, float]],
     bm25_results: list[tuple[Document, float]],
@@ -261,35 +508,24 @@ def search_knowledge(
         settings.retrieval_candidate_limit,
     )
 
-    if settings.retrieval_mode == "hybrid":
-        # 两路搜索都使用同一个权限表达式，随后在应用层执行可测试的 RRF。
-        dense_results = get_hybrid_dense_search_store().similarity_search_with_score(
+    if getattr(settings, "retrieval_hierarchical_enabled", False):
+        raw_results, min_score = _hierarchical_search(
             query=query.strip(),
-            k=candidate_k,
-            expr=permission_expr,
+            permission_expr=permission_expr,
+            candidate_k=candidate_k,
+            tenant_id=tenant_id,
+            settings=settings,
         )
-        bm25_results = get_hybrid_bm25_search_store().similarity_search_with_score(
-            query=query.strip(),
-            k=candidate_k,
-            expr=permission_expr,
-        )
-        raw_results = reciprocal_rank_fusion(
-            dense_results,
-            bm25_results,
-            rrf_k=settings.retrieval_rrf_k,
-            dense_min_score=settings.retrieval_min_score,
-            hybrid_dense_floor=settings.retrieval_hybrid_dense_floor,
-            bm25_relative_threshold=settings.retrieval_bm25_relative_threshold,
-        )
-        min_score = settings.retrieval_hybrid_min_score
     else:
-        # expr 会在 Milvus 搜索阶段过滤数据，避免召回无权限的文档。
-        raw_results = get_vector_store().similarity_search_with_score(
+        raw_results, min_score = _search_index(
             query=query.strip(),
-            k=candidate_k,
             expr=permission_expr,
+            k=candidate_k,
+            settings=settings,
         )
-        min_score = settings.retrieval_min_score
+
+    raw_results = _filter_to_current_versions(raw_results)
+    raw_results = _exclude_summary_results(raw_results)
 
     # 先完成已有的权限、阈值、近重复及单文档配额过滤，再精排候选。这样精排器
     # 永远不会看到无权限内容，也不会因同文档重复片段浪费模型上下文。
@@ -320,16 +556,34 @@ def search_knowledge(
         ]
 
     selected = candidate_results[:k]
+    selected = expand_parent_context(
+        selected,
+        neighbor_count=getattr(settings, "retrieval_parent_neighbor_count", 1),
+    )
     if not getattr(settings, "retrieval_context_compression_enabled", False):
         return selected
 
-    max_chars = getattr(settings, "retrieval_context_max_chars_per_chunk", 900)
+    default_max_chars = getattr(
+        settings,
+        "retrieval_context_max_chars_per_chunk",
+        900,
+    )
+    parent_max_chars = getattr(
+        settings,
+        "retrieval_parent_context_max_chars",
+        3200,
+    )
     return [
         (
             compress_document_context(
                 document,
                 query=query.strip(),
-                max_chars=max_chars,
+                max_chars=(
+                    parent_max_chars
+                    if document.metadata.get("retrieval_scope")
+                    == "parent_with_neighbors"
+                    else default_max_chars
+                ),
             ),
             score,
         )

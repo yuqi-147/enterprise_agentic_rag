@@ -23,12 +23,15 @@ _TRANSIENT_ERROR_MARKERS = (
     "connection aborted",
     "temporarily unavailable",
     "service unavailable",
+    "ocr 服务不可用",
+    "ocr service unavailable",
     "rate limit",
     "too many requests",
     " 429",
     " 502",
     " 503",
     " 504",
+    "remote end closed connection",
 )
 
 

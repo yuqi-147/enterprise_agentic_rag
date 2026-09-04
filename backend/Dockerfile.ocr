@@ -1,0 +1,21 @@
+FROM ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddle:3.0.0
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
+    PIP_DEFAULT_TIMEOUT=120
+
+WORKDIR /srv
+
+# PaddlePaddle CPU 运行时来自官方镜像，PaddleOCR 在独立服务中运行，
+# 不向 API / 常规 Celery Worker 注入重型视觉依赖。
+COPY requirements-ocr.txt ./
+RUN pip install --no-cache-dir -r requirements-ocr.txt
+
+COPY ocr_server.py ./
+
+EXPOSE 8080
+
+CMD ["python", "/srv/ocr_server.py"]

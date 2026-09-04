@@ -19,6 +19,9 @@ IndexJobStage = Literal[
     "splitting",
     "embedding",
     "vector_storing",
+    "staging",
+    "validating",
+    "activating",
 ]
 
 

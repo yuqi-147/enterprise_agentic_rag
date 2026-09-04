@@ -12,6 +12,7 @@ import type {
   DocumentListResponse,
   DocumentIndexJobResponse,
   DocumentUploadResponse,
+  DocumentVersionListResponse,
   DocumentVisibility,
 } from '../types/document'
 import type {
@@ -205,6 +206,37 @@ export function uploadDocument({
   })
 }
 
+export function uploadDocumentVersion({
+  accessToken,
+  documentId,
+  file,
+}: {
+  accessToken: string
+  documentId: string
+  file: File
+}): Promise<DocumentUploadResponse> {
+  const formData = new FormData()
+  formData.append('file', file)
+  return request<DocumentUploadResponse>(
+    '/documents/' + encodeURIComponent(documentId) + '/versions',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + accessToken },
+      body: formData,
+    },
+  )
+}
+
+export function getDocumentVersions(
+  accessToken: string,
+  documentId: string,
+): Promise<DocumentVersionListResponse> {
+  return request<DocumentVersionListResponse>(
+    '/documents/' + encodeURIComponent(documentId) + '/versions',
+    { headers: { Authorization: 'Bearer ' + accessToken } },
+  )
+}
+
 export function getDocumentIndexStatus(
   accessToken: string,
   documentId: string,
@@ -221,6 +253,21 @@ export function retryDocumentIndex(
 ): Promise<DocumentIndexJobResponse> {
   return request<DocumentIndexJobResponse>(
     '/documents/' + encodeURIComponent(documentId) + '/retry-index',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + accessToken },
+    },
+  )
+}
+
+export function retryDocumentVersionIndex(
+  accessToken: string,
+  documentId: string,
+  versionId: string,
+): Promise<DocumentIndexJobResponse> {
+  return request<DocumentIndexJobResponse>(
+    '/documents/' + encodeURIComponent(documentId) + '/versions/'
+      + encodeURIComponent(versionId) + '/retry-index',
     {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + accessToken },

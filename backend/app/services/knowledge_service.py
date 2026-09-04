@@ -43,6 +43,8 @@ def retrieve_knowledge(
                 page_number=metadata.get("page_number"),
                 department_id=metadata.get("department_id"),
                 visibility=metadata.get("visibility"),
+                element_id=metadata.get("element_id"),
+                chunk_type=metadata.get("chunk_type"),
             )
         )
 

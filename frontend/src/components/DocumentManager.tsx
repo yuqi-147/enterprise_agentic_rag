@@ -13,14 +13,18 @@ import {
   deleteDocument,
   cancelDocumentIndex,
   getDocumentIndexStatus,
+  getDocumentVersions,
   getDocuments,
   retryDocumentIndex,
+  retryDocumentVersionIndex,
   uploadDocument,
+  uploadDocumentVersion,
 } from '../lib/api'
 import type { AuthenticatedUser } from '../types/auth'
 import type {
   DocumentIndexJobResponse,
   DocumentListItem,
+  DocumentVersionItem,
   DocumentVisibility,
 } from '../types/document'
 
@@ -61,6 +65,9 @@ const indexStageLabels = {
   splitting: '正在切分',
   embedding: '正在向量化',
   vector_storing: '正在写入知识库',
+  staging: '正在写入 staging',
+  validating: '正在校验新版本',
+  activating: '正在切换新版本',
 } as const
 
 export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
@@ -74,6 +81,11 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
   const [isLoading, setIsLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [isUploadOpen, setIsUploadOpen] = useState(false)
+  const [versionTarget, setVersionTarget] = useState<DocumentListItem | null>(null)
+  const [versionHistoryTarget, setVersionHistoryTarget] = useState<DocumentListItem | null>(null)
+  const [versions, setVersions] = useState<DocumentVersionItem[]>([])
+  const [isLoadingVersions, setIsLoadingVersions] = useState(false)
+  const [versionHistoryError, setVersionHistoryError] = useState('')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [visibility, setVisibility] = useState<DocumentVisibility>('department')
   const [allowedDepartments, setAllowedDepartments] = useState('')
@@ -83,6 +95,7 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
   const [pendingDelete, setPendingDelete] = useState<DocumentListItem | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   const [retryingDocumentId, setRetryingDocumentId] = useState<string | null>(null)
+  const [retryingVersionId, setRetryingVersionId] = useState<string | null>(null)
   const [cancellingDocumentId, setCancellingDocumentId] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const canPublishInternal = user.role !== 'department_admin'
@@ -178,6 +191,7 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
   function closeUpload() {
     if (isUploading) return
     setIsUploadOpen(false)
+    setVersionTarget(null)
     resetUpload()
   }
 
@@ -207,7 +221,7 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
       setUploadError('请先选择需要入库的文档。')
       return
     }
-    if (visibility === 'restricted' && !allowedDepartments.trim()) {
+    if (!versionTarget && visibility === 'restricted' && !allowedDepartments.trim()) {
       setUploadError('指定部门可见时，请填写至少一个协作部门。')
       return
     }
@@ -215,13 +229,23 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
     setIsUploading(true)
     setUploadError('')
     try {
-      const response = await uploadDocument({
-        accessToken,
-        file: selectedFile,
-        visibility,
-        allowedDepartmentIds: visibility === 'restricted' ? allowedDepartments : '',
-      })
-      setSuccessMessage(response.filename + ' 的索引任务已创建，正在后台处理。')
+      const response = versionTarget
+        ? await uploadDocumentVersion({
+          accessToken,
+          documentId: versionTarget.document_id,
+          file: selectedFile,
+        })
+        : await uploadDocument({
+          accessToken,
+          file: selectedFile,
+          visibility,
+          allowedDepartmentIds: visibility === 'restricted' ? allowedDepartments : '',
+        })
+      setSuccessMessage(
+        response.filename + (versionTarget
+          ? ' 的新版本已进入 staging 校验，完成后将自动切换。'
+          : ' 的索引任务已创建，正在后台处理。'),
+      )
       setIsUploadOpen(false)
       resetUpload()
       await loadDocuments()
@@ -264,6 +288,30 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
     }
   }
 
+  async function retryVersionIndex(version: DocumentVersionItem) {
+    if (!versionHistoryTarget) return
+    setRetryingVersionId(version.version_id)
+    setVersionHistoryError('')
+    try {
+      await retryDocumentVersionIndex(
+        accessToken,
+        versionHistoryTarget.document_id,
+        version.version_id,
+      )
+      setSuccessMessage('V' + version.version_number + ' 已重新进入索引队列。')
+      const response = await getDocumentVersions(
+        accessToken,
+        versionHistoryTarget.document_id,
+      )
+      setVersions(response.items)
+      window.setTimeout(() => setSuccessMessage(''), 5000)
+    } catch (error) {
+      setVersionHistoryError(error instanceof Error ? error.message : '版本重新索引失败。')
+    } finally {
+      setRetryingVersionId(null)
+    }
+  }
+
   async function cancelIndex(document: DocumentListItem) {
     setCancellingDocumentId(document.document_id)
     setLoadError('')
@@ -276,6 +324,21 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
       setLoadError(error instanceof Error ? error.message : '取消索引失败。')
     } finally {
       setCancellingDocumentId(null)
+    }
+  }
+
+  async function openVersionHistory(document: DocumentListItem) {
+    setVersionHistoryTarget(document)
+    setVersions([])
+    setVersionHistoryError('')
+    setIsLoadingVersions(true)
+    try {
+      const response = await getDocumentVersions(accessToken, document.document_id)
+      setVersions(response.items)
+    } catch (error) {
+      setVersionHistoryError(error instanceof Error ? error.message : '版本历史加载失败。')
+    } finally {
+      setIsLoadingVersions(false)
     }
   }
 
@@ -345,6 +408,8 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
                   <td>{document.can_manage ? <div className="document-actions">
                     {document.status === 'processing' && <button className="cancel-index" type="button" onClick={() => void cancelIndex(document)} disabled={cancellingDocumentId === document.document_id}> {cancellingDocumentId === document.document_id ? '正在取消…' : '取消索引'} </button>}
                     {document.status === 'failed' && <button className="retry-document" type="button" onClick={() => void retryIndex(document)} disabled={retryingDocumentId === document.document_id}> {retryingDocumentId === document.document_id ? '正在重试…' : '重新索引'} </button>}
+                    <button className="retry-document" type="button" onClick={() => void openVersionHistory(document)}>版本历史</button>
+                    <button className="retry-document" type="button" onClick={() => { setVersionTarget(document); setIsUploadOpen(true) }}>上传新版本</button>
                     <button className="delete-document" type="button" onClick={() => setPendingDelete(document)} aria-label={'删除 ' + document.filename}>删除</button>
                   </div> : <span className="readonly-document" title="该文档由其他部门维护">只读</span>}</td>
                 </tr>
@@ -357,7 +422,7 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
       {isUploadOpen && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) closeUpload() }}>
           <section className="upload-modal" role="dialog" aria-modal="true" aria-labelledby="upload-title">
-            <header><div><p className="eyebrow">DOCUMENT INGESTION</p><h2 id="upload-title">上传知识文档</h2></div><button type="button" onClick={closeUpload} aria-label="关闭上传窗口">×</button></header>
+            <header><div><p className="eyebrow">DOCUMENT INGESTION</p><h2 id="upload-title">{versionTarget ? '上传新版本' : '上传知识文档'}</h2></div><button type="button" onClick={closeUpload} aria-label="关闭上传窗口">×</button></header>
             <form onSubmit={handleUpload}>
               <button className={'file-dropzone ' + (selectedFile ? 'selected' : '')} type="button" onClick={() => fileInputRef.current?.click()} onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
                 <input ref={fileInputRef} type="file" accept=".pdf,.docx,.md" onChange={handleFileChange} tabIndex={-1} />
@@ -365,18 +430,18 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
                 {selectedFile ? <><strong>{selectedFile.name}</strong><span className="selected-file-meta"><b>{formatBytes(selectedFile.size)}</b><em>点击重新选择</em></span></> : <><strong>拖放文档到这里，或点击选择</strong><small>支持 PDF、DOCX、Markdown</small></>}
               </button>
 
-              <fieldset className="visibility-fieldset">
+              {versionTarget ? <p className="upload-version-note">将创建 <strong>{versionTarget.filename}</strong> 的新版本；访问范围会继承当前逻辑文档，旧版本会继续对外提供检索，直到新版本完成校验。</p> : <fieldset className="visibility-fieldset">
                 <legend>访问范围</legend>
                 <div className="visibility-options">
                   <label><input type="radio" name="visibility" checked={visibility === 'department'} onChange={() => setVisibility('department')} /><span><strong>仅本部门</strong><small>只有 {user.department_id} 部门可访问</small></span></label>
                   <label><input type="radio" name="visibility" checked={visibility === 'restricted'} onChange={() => setVisibility('restricted')} /><span><strong>指定部门</strong><small>本部门与协作部门共同访问</small></span></label>
                   {canPublishInternal && <label><input type="radio" name="visibility" checked={visibility === 'internal'} onChange={() => setVisibility('internal')} /><span><strong>全公司</strong><small>当前租户内所有部门可访问</small></span></label>}
                 </div>
-              </fieldset>
+              </fieldset>}
 
-              {visibility === 'restricted' && <label className="department-input"><span>协作部门 ID</span><input value={allowedDepartments} onChange={(event) => setAllowedDepartments(event.target.value)} placeholder="例如 Sales,HR（使用英文逗号分隔）" /><small>文档始终归属 {user.department_id}，这里只增加可访问部门。</small></label>}
+              {!versionTarget && visibility === 'restricted' && <label className="department-input"><span>协作部门 ID</span><input value={allowedDepartments} onChange={(event) => setAllowedDepartments(event.target.value)} placeholder="例如 Sales,HR（使用英文逗号分隔）" /><small>文档始终归属 {user.department_id}，这里只增加可访问部门。</small></label>}
               {uploadError && <div className="upload-error">{uploadError}</div>}
-              <footer><button type="button" onClick={closeUpload} disabled={isUploading}>取消</button><button className="upload-submit" type="submit" disabled={isUploading}>{isUploading ? '正在解析并建立索引…' : '上传并建立索引'}<span>→</span></button></footer>
+              <footer><button type="button" onClick={closeUpload} disabled={isUploading}>取消</button><button className="upload-submit" type="submit" disabled={isUploading}>{isUploading ? '正在解析并建立索引…' : versionTarget ? '上传新版本并校验' : '上传并建立索引'}<span>→</span></button></footer>
             </form>
           </section>
         </div>
@@ -387,6 +452,19 @@ export function DocumentManager({ accessToken, user }: DocumentManagerProps) {
           <section className="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-title">
             <span className="confirm-icon">!</span><h2 id="delete-title">删除这份知识文档？</h2><p><strong>{pendingDelete.filename}</strong> 的业务记录、原文件和全部向量片段都会被删除，之后将无法被知识库检索。</p>
             <div><button type="button" onClick={() => setPendingDelete(null)} disabled={isDeleting}>取消</button><button type="button" onClick={() => void confirmDelete()} disabled={isDeleting}>{isDeleting ? '正在删除…' : '确认删除'}</button></div>
+          </section>
+        </div>
+      )}
+
+      {versionHistoryTarget && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setVersionHistoryTarget(null) }}>
+          <section className="confirm-modal version-history-modal" role="dialog" aria-modal="true" aria-labelledby="version-history-title">
+            <h2 id="version-history-title">版本历史</h2>
+            <p><strong>{versionHistoryTarget.filename}</strong> 的每次上传均会保留原文件、解析结果和引用快照。</p>
+            {isLoadingVersions ? <p>正在读取版本记录…</p> : versionHistoryError ? <p className="index-error">{versionHistoryError}</p> : <ul className="version-history-list">
+              {versions.map((version) => <li key={version.version_id}><div><strong>V{version.version_number}</strong><span className={'index-status ' + (version.status === 'active' ? 'indexed' : version.status === 'failed' ? 'failed' : 'processing')}><i />{version.status === 'active' ? '当前版本' : version.status === 'staged' ? '已完成 staging' : version.status === 'archived' ? '已归档' : version.status === 'failed' ? '失败' : '处理中'}</span></div><small>{formatBytes(version.size)} · {version.chunk_count} Chunks · {formatDate(version.created_at)}</small>{version.total_page_count > 0 && <small>页面：共 {version.total_page_count} 页 · 复用 {version.reused_page_count} 页 · 重建 {version.rebuild_page_count} 页</small>}{version.error_message && <small className="index-error">{version.error_message}</small>}{version.status === 'failed' && <button className="retry-document" type="button" onClick={() => void retryVersionIndex(version)} disabled={retryingVersionId === version.version_id}>{retryingVersionId === version.version_id ? '正在重试…' : '重新索引此版本'}</button>}</li>)}
+            </ul>}
+            <div><button type="button" onClick={() => setVersionHistoryTarget(null)}>关闭</button></div>
           </section>
         </div>
       )}

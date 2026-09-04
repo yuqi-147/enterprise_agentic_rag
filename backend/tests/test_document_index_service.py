@@ -1,28 +1,26 @@
-from unittest import TestCase
-from tempfile import TemporaryDirectory
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from tempfile import TemporaryDirectory
+from unittest import TestCase
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 import app.models  # noqa: F401: 导入全部模型以注册 Base.metadata
 from app.db.session import Base
+from app.models.document import DocumentRecord
 from app.services.document_index_service import (
-    cancel_document_index_job,
     InvalidIndexJobStateError,
+    cancel_document_index_job,
     create_document_index_job,
     create_document_index_retry,
     mark_document_index_job_running,
     mark_document_index_job_succeeded,
     update_document_index_job_progress,
 )
-from app.models.document import DocumentRecord
 from app.services.document_service import (
     create_document_index_request,
-    execute_document_index,
 )
+from app.storage.object_storage import get_object_storage_for_upload_dir
 
 
 class DocumentIndexJobServiceTests(TestCase):
@@ -45,16 +43,8 @@ class DocumentIndexJobServiceTests(TestCase):
         self.assertEqual(job.stage, "saving")
         self.assertEqual(job.progress, 0)
 
-        mark_document_index_job_running(
-            job,
-            stage="parsing",
-            progress=25,
-        )
-        update_document_index_job_progress(
-            job,
-            stage="embedding",
-            progress=80,
-        )
+        mark_document_index_job_running(job, stage="parsing", progress=25)
+        update_document_index_job_progress(job, stage="embedding", progress=80)
         mark_document_index_job_succeeded(job)
 
         self.assertEqual(job.status, "succeeded")
@@ -71,13 +61,9 @@ class DocumentIndexJobServiceTests(TestCase):
         mark_document_index_job_running(job, progress=50)
 
         with self.assertRaises(InvalidIndexJobStateError):
-            update_document_index_job_progress(
-                job,
-                stage="splitting",
-                progress=40,
-            )
+            update_document_index_job_progress(job, stage="splitting", progress=40)
 
-    def test_upload_creation_and_index_execution_are_separate_steps(self) -> None:
+    def test_upload_creation_defers_indexing_and_stores_original(self) -> None:
         with TemporaryDirectory() as upload_dir:
             request = create_document_index_request(
                 filename="knowledge.md",
@@ -96,42 +82,13 @@ class DocumentIndexJobServiceTests(TestCase):
 
             self.assertEqual(request.document.status, "processing")
             self.assertEqual(request.job.status, "queued")
-            self.assertTrue(
-                (Path(upload_dir) / request.document.stored_filename).exists()
-            )
-
-            vector_store = Mock()
-            chunk = SimpleNamespace(metadata={})
-            with (
-                patch(
-                    "app.services.document_service.load_document",
-                    return_value=[SimpleNamespace()],
+            self.assertIsNotNone(request.version.storage_uri)
+            self.assertTrue((request.version.storage_uri or "").startswith("local://"))
+            self.assertEqual(
+                get_object_storage_for_upload_dir(Path(upload_dir)).read_bytes(
+                    request.version.storage_uri or ""
                 ),
-                patch(
-                    "app.services.document_service.split_documents",
-                    return_value=[chunk],
-                ),
-                patch(
-                    "app.services.document_service.get_vector_store",
-                    return_value=vector_store,
-                ),
-                patch(
-                    "app.services.document_service.delete_document_vectors",
-                ) as delete_vectors,
-            ):
-                document = execute_document_index(
-                    self.session,
-                    document_id=request.document.document_id,
-                    job_id=request.job.job_id,
-                    upload_dir=Path(upload_dir),
-                )
-
-            self.assertEqual(document.status, "indexed")
-            self.assertEqual(document.chunk_count, 1)
-            self.assertEqual(request.job.status, "succeeded")
-            vector_store.add_documents.assert_called_once()
-            delete_vectors.assert_called_once_with(
-                document_id=request.document.document_id,
+                b"# Internal knowledge",
             )
 
     def test_failed_document_creates_a_new_retry_job(self) -> None:
@@ -152,10 +109,7 @@ class DocumentIndexJobServiceTests(TestCase):
         self.session.add(document)
         self.session.commit()
 
-        original_job = create_document_index_job(
-            self.session,
-            document_id=document.document_id,
-        )
+        original_job = create_document_index_job(self.session, document_id=document.document_id)
         original_job.status = "failed"
         self.session.commit()
 
@@ -188,10 +142,7 @@ class DocumentIndexJobServiceTests(TestCase):
         )
         self.session.add(document)
         self.session.commit()
-        job = create_document_index_job(
-            self.session,
-            document_id=document.document_id,
-        )
+        job = create_document_index_job(self.session, document_id=document.document_id)
         mark_document_index_job_running(job)
 
         cancelled_job = cancel_document_index_job(

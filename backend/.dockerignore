@@ -8,7 +8,6 @@ __pycache__/
 .ruff_cache/
 data/
 tests/
-scripts/
 *.db
 *.log
 README.md

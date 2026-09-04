@@ -43,15 +43,14 @@ class DocumentUploadDispatchTests(IsolatedAsyncioTestCase):
             file=BytesIO(b"# Internal knowledge"),
         )
 
-    async def test_upload_dispatches_task_and_returns_processing(self) -> None:
+    async def test_upload_wakes_outbox_dispatcher_and_returns_processing(self) -> None:
         with (
             patch(
                 "app.api.routes.documents.create_document_index_request",
                 return_value=self.request,
             ),
             patch(
-                "app.api.routes.documents.index_document_task.apply_async",
-                return_value=SimpleNamespace(id="celery-task-1"),
+                "app.api.routes.documents.dispatch_pending_document_index_outbox_events_task.apply_async",
             ) as apply_async,
         ):
             response = await upload_document(
@@ -64,41 +63,32 @@ class DocumentUploadDispatchTests(IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status, "processing")
         self.assertEqual(response.job_id, self.job.job_id)
-        self.assertEqual(self.job.celery_task_id, "celery-task-1")
         apply_async.assert_called_once_with(
-            kwargs={
-                "document_id": self.document.document_id,
-                "job_id": self.job.job_id,
-            }
+            kwargs={"limit": 50},
+            queue="maintenance",
         )
-        self.session.commit.assert_called_once()
 
-    async def test_upload_marks_job_failed_when_broker_is_unavailable(self) -> None:
+    async def test_upload_stays_accepted_when_outbox_wakeup_is_unavailable(self) -> None:
         with (
             patch(
                 "app.api.routes.documents.create_document_index_request",
                 return_value=self.request,
             ),
             patch(
-                "app.api.routes.documents.index_document_task.apply_async",
+                "app.api.routes.documents.dispatch_pending_document_index_outbox_events_task.apply_async",
                 side_effect=ConnectionError("connection refused"),
             ),
-            patch(
-                "app.api.routes.documents.mark_document_index_terminal_failure",
-            ) as mark_failed,
         ):
-            with self.assertRaises(HTTPException) as raised:
-                await upload_document(
-                    current_user=self.user,
-                    file=self._upload_file(),
-                    visibility="department",
-                    allowed_department_ids="",
-                    session=self.session,
-                )
+            response = await upload_document(
+                current_user=self.user,
+                file=self._upload_file(),
+                visibility="department",
+                allowed_department_ids="",
+                session=self.session,
+            )
 
-        self.assertEqual(raised.exception.status_code, 503)
-        mark_failed.assert_called_once()
-        self.session.rollback.assert_called_once()
+        self.assertEqual(response.status, "processing")
+        self.session.rollback.assert_not_called()
 
     def test_index_status_returns_latest_job(self) -> None:
         job = SimpleNamespace(

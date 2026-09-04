@@ -6,6 +6,8 @@ from pydantic import ConfigDict
 
 class DocumentUploadResponse(BaseModel):
     document_id: str
+    version_id: str | None = None
+    version_number: int | None = None
     job_id: str | None = None
     filename: str
     content_type: str | None
@@ -32,6 +34,7 @@ class DocumentListItem(BaseModel):
     status: str
     chunk_count: int
     error_message: str | None
+    current_version_id: str | None = None
     # 当前用户是否有权管理（例如删除）这份文档。
     can_manage: bool = False
     created_at: datetime
@@ -48,6 +51,36 @@ class DocumentListResponse(BaseModel):
     total: int
     offset: int
     limit: int
+
+
+class DocumentVersionItem(BaseModel):
+    """逻辑文档的一次不可变上传快照。"""
+
+    version_id: str
+    document_id: str
+    version_number: int
+    filename: str
+    content_type: str | None
+    size: int
+    file_hash: str
+    status: str
+    parser_version: str | None
+    embedding_model_version: str | None
+    chunk_count: int
+    total_page_count: int
+    reused_page_count: int
+    rebuild_page_count: int
+    error_message: str | None
+    activated_at: datetime | None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class DocumentVersionListResponse(BaseModel):
+    document_id: str
+    current_version_id: str | None
+    items: list[DocumentVersionItem]
     
 class DocumentDeleteResponse(BaseModel):
     """文档删除结果。"""

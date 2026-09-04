@@ -1,23 +1,24 @@
-FROM python:3.12-slim
+ARG BASE_IMAGE=enterprise-rag-backend:base
+FROM ${BASE_IMAGE}
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
+USER root
+
+ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 WORKDIR /app
 
-# 依赖层独立复制，业务代码变化时可复用 Docker 缓存。
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# 当前服务器已有可用基础镜像。使用随包提供的 Linux wheel 离线安装本次新增
+# 依赖，避免服务器网络和旧的全量冻结 requirements 影响构建。
+COPY wheelhouse /wheelhouse
+RUN pip install --no-index --no-deps --find-links=/wheelhouse \
+    minio==7.2.20 pycryptodome==3.23.0 pymupdf==1.27.2
 
 # 镜像不包含真实配置、上传文件或本地数据库；这些由运行时环境提供。
-RUN groupadd --system app && useradd --system --gid app --create-home app
 COPY --chown=app:app app ./app
+COPY --chown=app:app scripts ./scripts
 COPY --chown=app:app migrations ./migrations
 COPY --chown=app:app alembic.ini ./
-
-RUN mkdir -p /app/data/uploads && chown -R app:app /app/data
 
 USER app
 

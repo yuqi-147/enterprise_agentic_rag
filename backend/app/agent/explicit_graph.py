@@ -4,6 +4,8 @@ LangChain 负责模型与工具组件；本模块用 LangGraph 将查询改写�
 工具路由、检索质量评估和引用校验固定为可审计的状态图。
 """
 
+import asyncio
+import json
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
@@ -18,6 +20,7 @@ from app.agent.tools.knowledge_search import knowledge_search
 from app.agent.tools.web_search import web_search, web_search_available
 from app.core.config import get_settings
 from app.llm.chat_model import get_chat_model
+from app.services.table_analysis_service import compute_retrieved_table_value
 
 
 # 初始检索外仅允许一次查询扩展，避免低质量检索导致无限循环和额外 Token 成本。
@@ -55,6 +58,7 @@ class EnterpriseAgentState(TypedDict, total=False):
     retrieval_top_score: float | None
     conversation_summary: str
     summarized_message_count: int
+    table_computation: dict[str, Any] | None
 
 
 def _message_text(message: AnyMessage) -> str:
@@ -486,6 +490,48 @@ def evaluate_retrieval(state: EnterpriseAgentState) -> dict[str, object]:
     }
 
 
+def analyze_table_computation(
+    state: EnterpriseAgentState,
+    runtime: Runtime[AgentContext],
+) -> dict[str, object]:
+    """仅在可靠检索结果中发现表格 Child 时运行受控数值计算。"""
+
+    artifact: dict[str, Any] | None = None
+    for message in reversed(_current_turn_messages(state["messages"])):
+        if isinstance(message, ToolMessage) and message.name == "knowledge_search":
+            artifact = message.artifact if isinstance(message.artifact, dict) else None
+            break
+    results = artifact.get("results", []) if artifact else []
+    if not isinstance(results, list):
+        return {"table_computation": None}
+    element_ids = [
+        str(item["element_id"])
+        for item in results
+        if isinstance(item, dict)
+        and item.get("element_id")
+        and item.get("chunk_type") == "table_row_group"
+    ]
+    evidence_ids = [
+        str(item["chunk_id"])
+        for item in results
+        if isinstance(item, dict) and item.get("chunk_id")
+    ]
+    computation = compute_retrieved_table_value(
+        query=state["rewritten_query"],
+        tenant_id=runtime.context.tenant_id,
+        candidate_element_ids=element_ids,
+        evidence_chunk_ids=evidence_ids,
+    )
+    return {"table_computation": computation}
+
+
+async def analyze_table_computation_async(
+    state: EnterpriseAgentState,
+    runtime: Runtime[AgentContext],
+) -> dict[str, object]:
+    return await asyncio.to_thread(analyze_table_computation, state, runtime)
+
+
 def retry_query(state: EnterpriseAgentState) -> dict[str, object]:
     """对低质量企业检索做一次受限的查询扩展。"""
 
@@ -540,11 +586,19 @@ def generate_answer(state: EnterpriseAgentState) -> dict[str, object]:
         if state.get("requires_internal_evidence")
         else "如使用工具结果，请忠实说明其来源；不要将网页资料称作内部资料。"
     )
+    table_context = state.get("table_computation")
+    calculation_instruction = (
+        "\n本轮受控表格计算结果如下（它由程序而非模型完成）。如用于回答，"
+        "必须忠实使用 value 与 matched_rows，且引用 evidence_chunk_ids 中对应的 Chunk ID：\n"
+        + json.dumps(table_context, ensure_ascii=False)
+        if table_context
+        else ""
+    )
     response = get_chat_model().invoke(
         [
             SystemMessage(
                 content=(
-                    "你是企业知识库智能助手。" + evidence_instruction +
+                    "你是企业知识库智能助手。" + evidence_instruction + calculation_instruction +
                     "若证据不足，明确说明未找到可靠依据，绝不猜测或编造。"
                 )
             ),
@@ -569,12 +623,20 @@ async def generate_answer_async(
         if state.get("requires_internal_evidence")
         else "如使用工具结果，请忠实说明其来源；不要将网页资料称作内部资料。"
     )
+    table_context = state.get("table_computation")
+    calculation_instruction = (
+        "\n本轮受控表格计算结果如下（它由程序而非模型完成）。如用于回答，"
+        "必须忠实使用 value 与 matched_rows，且引用 evidence_chunk_ids 中对应的 Chunk ID：\n"
+        + json.dumps(table_context, ensure_ascii=False)
+        if table_context
+        else ""
+    )
     parts: list[str] = []
     async for chunk in get_chat_model().astream(
         [
             SystemMessage(
                 content=(
-                    "你是企业知识库智能助手。" + evidence_instruction +
+                    "你是企业知识库智能助手。" + evidence_instruction + calculation_instruction +
                     "若证据不足，明确说明未找到可靠依据，绝不猜测或编造。"
                 )
             ),
@@ -647,7 +709,7 @@ def _after_retrieval(state: EnterpriseAgentState) -> str:
         return "retry_query"
     if not state.get("retrieval_reliable"):
         return "verify_citation"
-    return "generate_answer"
+    return "analyze_table_computation"
 
 
 def build_explicit_agent_graph(
@@ -669,6 +731,10 @@ def build_explicit_agent_graph(
     workflow.add_node("prepare_knowledge_search", prepare_knowledge_search)
     workflow.add_node("knowledge_search", ToolNode([knowledge_search]))
     workflow.add_node("evaluate_retrieval", evaluate_retrieval)
+    workflow.add_node(
+        "analyze_table_computation",
+        analyze_table_computation_async if is_async else analyze_table_computation,
+    )
     workflow.add_node("retry_query", retry_query_async if is_async else retry_query)
     workflow.add_node("prepare_web_search", prepare_web_search)
     workflow.add_node("web_search", ToolNode([web_search]))
@@ -705,11 +771,12 @@ def build_explicit_agent_graph(
         _after_retrieval,
         {
             "retry_query": "retry_query",
-            "generate_answer": "generate_answer",
+            "analyze_table_computation": "analyze_table_computation",
             "verify_citation": "verify_citation",
         },
     )
     workflow.add_edge("retry_query", "prepare_knowledge_search")
+    workflow.add_edge("analyze_table_computation", "generate_answer")
     workflow.add_edge("prepare_web_search", "web_search")
     workflow.add_edge("web_search", "generate_answer")
     workflow.add_edge("prepare_calculator", "calculator")

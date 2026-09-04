@@ -3,6 +3,7 @@ from typing import Literal
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 from app.models.document import DocumentRecord
+from app.models.document_version import DocumentVersionRecord
 from app.models.document_permission import (
     DocumentDepartmentPermissionRecord,
 )
@@ -87,6 +88,102 @@ def add_document(
     session.flush()                 #flush():事务尚未最终提交，可以提前获得数据库生成的 ID
 
     return document
+
+
+def add_document_version(
+    session: Session,
+    version: DocumentVersionRecord,
+) -> DocumentVersionRecord:
+    """在当前事务中创建不可变的文档版本。"""
+
+    session.add(version)
+    session.flush()
+    return version
+
+
+def get_current_document_version(
+    session: Session,
+    *,
+    document: DocumentRecord,
+) -> DocumentVersionRecord | None:
+    """读取逻辑文档当前版本；兼容尚未迁移完成的旧记录。"""
+
+    if document.current_version_id is None:
+        return None
+    return session.get(DocumentVersionRecord, document.current_version_id)
+
+
+def get_document_version(
+    session: Session,
+    *,
+    document_id: str,
+    version_id: str,
+) -> DocumentVersionRecord | None:
+    """读取属于指定逻辑文档的版本，避免仅凭 version_id 越权关联。"""
+
+    statement = select(DocumentVersionRecord).where(
+        DocumentVersionRecord.document_id == document_id,
+        DocumentVersionRecord.version_id == version_id,
+    )
+    return session.scalar(statement)
+
+
+def find_duplicate_document_version(
+    session: Session,
+    *,
+    document_id: str,
+    file_hash: str,
+) -> DocumentVersionRecord | None:
+    """同一逻辑文档内以内容哈希去重，历史版本也不可重复创建。"""
+
+    statement = select(DocumentVersionRecord).where(
+        DocumentVersionRecord.document_id == document_id,
+        DocumentVersionRecord.file_hash == file_hash,
+    )
+    return session.scalar(statement)
+
+
+def get_next_document_version_number(
+    session: Session,
+    *,
+    document_id: str,
+) -> int:
+    """在同一文档范围内生成连续版本号。"""
+
+    latest_number = session.scalar(
+        select(func.max(DocumentVersionRecord.version_number)).where(
+            DocumentVersionRecord.document_id == document_id
+        )
+    )
+    return int(latest_number or 0) + 1
+
+
+def list_document_versions(
+    session: Session,
+    *,
+    document_id: str,
+) -> list[DocumentVersionRecord]:
+    """按版本号倒序返回历史，便于界面展示与审计。"""
+
+    statement = (
+        select(DocumentVersionRecord)
+        .where(DocumentVersionRecord.document_id == document_id)
+        .order_by(DocumentVersionRecord.version_number.desc())
+    )
+    return list(session.scalars(statement))
+
+
+def list_document_versions_for_deletion(
+    session: Session,
+    *,
+    document_id: str,
+) -> list[DocumentVersionRecord]:
+    """删除逻辑文档前列出全部版本，供清理原始对象。"""
+
+    statement = select(DocumentVersionRecord).where(
+        DocumentVersionRecord.document_id == document_id
+    )
+    return list(session.scalars(statement))
 
 
 def get_document(
